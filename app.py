@@ -24,12 +24,17 @@ class UpstoxError(Exception):
 
 
 def api_get(path: str, token: str):
-    r = requests.get(
-        BASE + path,
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-        timeout=30,
-    )
-    time.sleep(0.25)  # stay under rate limits
+    for attempt in range(4):
+        r = requests.get(
+            BASE + path,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            timeout=30,
+        )
+        time.sleep(0.2)  # stay under rate limits
+        if r.status_code == 429:  # rate limited -> back off and retry
+            time.sleep(2 * (attempt + 1))
+            continue
+        break
     if r.status_code != 200:
         raise UpstoxError(f"{r.status_code}: {r.text[:200]}")
     return r.json()
@@ -114,12 +119,18 @@ def process_stock(symbol: str, key: str, token: str, today: str) -> dict:
 
 
 # --------------------------------- UI -------------------------------------
+DEFAULT_SYMBOLS = ['ADANIENT', 'ADANIPORTS', 'AMBUJACEM', 'APOLLOHOSP', 'ASHOKLEY', 'ASIANPAINT', 'AUBANK', 'AUROPHARMA', 'AXISBANK', 'BAJAJ-AUTO', 'BAJAJFINSV', 'BAJFINANCE', 'BANDHANBNK', 'BANKBARODA', 'BHARTIARTL', 'BHEL', 'BIOCON', 'BPCL', 'BRITANNIA', 'CANBK', 'CHOLAFIN', 'CIPLA', 'COALINDIA', 'COFORGE', 'DIVISLAB', 'DIXON', 'DLF', 'DRREDDY', 'EICHERMOT', 'FEDERALBNK', 'GAIL', 'GLENMARK', 'HAL', 'HCLTECH', 'HDFCBANK', 'HDFCLIFE', 'HEROMOTOCO', 'HINDALCO', 'HINDPETRO', 'HINDUNILVR', 'ICICIBANK', 'IDEA', 'IDFCFIRSTB', 'INDUSINDBK', 'INDUSTOWER', 'INFY', 'IOC', 'ITC', 'JINDALSTEL', 'JSWSTEEL', 'JUBLFOOD', 'KOTAKBANK', 'LT', 'LUPIN', 'M&M', 'MARUTI', 'MOTHERSON', 'NESTLEIND', 'NMDC', 'NTPC', 'ONGC', 'PERSISTENT', 'PFC', 'PNB', 'POLYCAB', 'POWERGRID', 'RBLBANK', 'RECLTD', 'RELIANCE', 'SAIL', 'SBIN', 'SRF', 'SUNPHARMA', 'TATACONSUM', 'TATAPOWER', 'TATASTEEL', 'TCS', 'TECHM', 'TITAN', 'TVSMOTOR', 'ULTRACEMCO', 'UPL', 'VEDL', 'VOLTAS', 'WIPRO']
+
 now = datetime.now(IST)
 today = now.strftime("%Y-%m-%d")
 
 with st.sidebar:
     st.header("Settings")
-    token = st.secrets.get("UPSTOX_TOKEN", "") if hasattr(st, "secrets") else ""
+    token = ""
+    try:
+        token = st.secrets.get("UPSTOX_TOKEN", "")
+    except Exception:
+        pass
     token = st.text_input(
         "Upstox access token (expires daily)",
         value=token,
@@ -131,15 +142,21 @@ with st.sidebar:
         st.warning("First 5-min candle completes at 09:20 IST. Run after 09:21.")
 
 st.markdown(
-    "Enter NSE stock symbols (e.g. `RELIANCE`, `TCS`). The app fetches the **first 5-minute close** "
-    "(Open Price), picks the **ATM strike nearest that close**, then gets the **previous-day high/low** "
-    "of that strike's **CE** and **PE**."
+    "Scans the stocks below: **first 5-minute close** (Open Price) -> **ATM strike nearest that close** -> "
+    "**previous-day high/low** of that strike's **CE** and **PE**."
 )
 
-default = pd.DataFrame({"Stock": ["RELIANCE", "TCS", "INFY"], "Instrument Key (optional override)": ["", "", ""]})
-stocks_df = st.data_editor(default, num_rows="dynamic", use_container_width=True)
+default = pd.DataFrame({
+    "Stock": DEFAULT_SYMBOLS,
+    "Instrument Key (optional override)": [""] * len(DEFAULT_SYMBOLS),
+})
+with st.expander(f"Stock list ({len(DEFAULT_SYMBOLS)} stocks) - edit / add / remove", expanded=False):
+    stocks_df = st.data_editor(default, num_rows="dynamic", use_container_width=True, height=300)
 
-if st.button("Fetch data", type="primary"):
+n = int(stocks_df["Stock"].dropna().shape[0])
+st.caption(f"Estimated time: about {max(1, round(n * 1.5 / 60))} minute(s) for {n} stocks.")
+
+if st.button("Scan all stocks", type="primary"):
     if not token:
         st.error("Please enter your Upstox access token in the sidebar.")
         st.stop()
@@ -153,10 +170,12 @@ if st.button("Fetch data", type="primary"):
     results, errors = [], []
     items = stocks_df.dropna(subset=["Stock"]).to_dict("records")
     bar = st.progress(0.0)
+    status = st.empty()
     for i, it in enumerate(items, 1):
         sym = str(it["Stock"]).strip().upper()
         if not sym:
             continue
+        status.text(f"Processing {sym} ({i}/{len(items)})")
         key = str(it.get("Instrument Key (optional override)") or "").strip() or key_map.get(sym)
         try:
             if not key:
@@ -165,17 +184,25 @@ if st.button("Fetch data", type="primary"):
         except Exception as e:
             errors.append({"Stock": sym, "Error": str(e)})
         bar.progress(i / max(len(items), 1))
+    status.empty()
+    st.session_state["results"] = pd.DataFrame(results)
+    st.session_state["errors"] = pd.DataFrame(errors)
+    st.session_state["run_date"] = today
 
-    if results:
-        out = pd.DataFrame(results)
-        st.success(f"Done: {len(results)} stock(s).")
-        st.dataframe(out, use_container_width=True)
+# Results live in session_state so they survive download-button reruns
+if "results" in st.session_state:
+    out = st.session_state["results"]
+    errs = st.session_state["errors"]
+    run_date = st.session_state["run_date"]
+    st.success(f"{len(out)} stock(s) done, {len(errs)} failed. (run date {run_date})")
+    if not out.empty:
+        st.dataframe(out, use_container_width=True, height=500)
         buf = io.BytesIO()
         out.to_excel(buf, index=False, sheet_name="ATM Data")
         c1, c2 = st.columns(2)
-        c1.download_button("Download Excel", buf.getvalue(), f"atm_data_{today}.xlsx",
+        c1.download_button("Download Excel", buf.getvalue(), f"atm_data_{run_date}.xlsx",
                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        c2.download_button("Download CSV", out.to_csv(index=False), f"atm_data_{today}.csv", "text/csv")
-    if errors:
-        st.error("Some stocks failed:")
-        st.dataframe(pd.DataFrame(errors), use_container_width=True)
+        c2.download_button("Download CSV", out.to_csv(index=False), f"atm_data_{run_date}.csv", "text/csv")
+    if not errs.empty:
+        st.error("Some stocks failed (e.g. no F&O contracts, renamed symbol, no previous-day trade):")
+        st.dataframe(errs, use_container_width=True)
